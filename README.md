@@ -33,15 +33,16 @@ The `./llauncher` wrapper script handles the venv.
    - Adjust `ngl` (GPU layers), ports, context sizes based on your hardware.
    - Customize `extra_flags`.
 
-2. Setup directories:
+2. Run interactive setup (creates dirs, guides config):
    ```bash
    ./llauncher setup
    ```
+   (Choose options to add/edit agents, or launch TUI)
 
-3. Check agents:
+3. Check agents (list now includes status, status shows only running by default):
    ```bash
    ./llauncher list
-   ./llauncher status
+   ./llauncher status --all
    ```
 
 4. Start an agent:
@@ -68,11 +69,11 @@ The `./llauncher` wrapper script handles the venv.
 - `start [AGENT] [--all] [--verbose]`: Launch server(s)
 - `stop [AGENT] [--all] [--force|--kill]`: Stop server(s)
 - `restart [AGENT] [--all]`: Restart
-- `status [--all]`: Show table of running status, PIDs, ports
-- `list`: List configured agents
+- `status [--all]`: Show *only running agents* by default (use `--all` to include stopped)
+- `list`: List *all* agents with runtime status in table
 - `logs AGENT [--follow] [--lines N]`: View or tail logs
 - `clear-cache [AGENT] [--all]`: Clean stale PIDs and agent caches
-- `setup`: Initialize directories and show info
+- `setup`: Interactive menu guiding through adding/removing agents, settings, TUI
 
 ## Configuration (`config.yaml`)
 
