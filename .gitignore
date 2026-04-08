@@ -1,0 +1,24 @@
+# Virtual environments
+venv/
+.venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Logs and data
+*.log
+llauncher.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local config overrides (if any)
+config.local.yaml
+
+# llauncher runtime dirs (these are created in ~/.llauncher)
+.pids/
+.logs/
+.cache/

@@ -1,0 +1,11 @@
+#!/bin/bash
+# Wrapper for llauncher using the venv
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VENV_PYTHON="$SCRIPT_DIR/venv/bin/python"
+
+if [ ! -f "$VENV_PYTHON" ]; then
+    echo "Error: Virtual environment not found. Run: python3 -m venv venv && source venv/bin/activate && pip install pyyaml psutil rich typer"
+    exit 1
+fi
+
+exec "$VENV_PYTHON" "$SCRIPT_DIR/llauncher.py" "$@"

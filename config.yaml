@@ -1,0 +1,50 @@
+# llauncher configuration
+# Agent names map to specific llama.cpp server configurations
+
+llama_server_bin: "llama-server"  # assumes in PATH, or full path
+
+base_port: 8080
+default_ctx: 32768
+default_ngl: 43  # adjust based on GPU
+default_threads: 8
+default_host: "0.0.0.0"
+
+agents:
+  # Add/remove agents here. Each gets its own llama-server instance on unique port.
+  # Replace model paths with real GGUF files from Hugging Face (e.g. Meta-Llama-3.1-8B-Instruct.Q6_K.gguf).
+  brain:
+    model: "~/models/Meta-Llama-3.1-8B-Instruct.Q5_K_M.gguf"  # replace with actual path
+    port: 8081
+    ctx_size: 32768
+    ngl: 99                    # n-gpu-layers, adjust to your VRAM (lower = less GPU)
+    threads: 12
+    # Additional llama-server flags (see `llama-server --help`)
+    extra_flags:
+      - "--flash-attn"
+      # "--no-mmap" is added globally in code; add others like "--rope-scale 1.0" here
+    # system_prompt: "You are a helpful general intelligence agent."  # Handled via API now
+
+  coder:
+    model: "~/models/deepseek-coder-v2.Q4_K_M.gguf"  # example coder model
+    port: 8082
+    ctx_size: 16384
+    ngl: 99
+    threads: 8
+    extra_flags:
+      - "--flash-attn"
+
+  researcher:
+    model: "~/models/Llama-3.2-11B-Vision-Instruct.Q4_K_M.gguf"  # or a large context model
+    port: 8083
+    ctx_size: 32768
+    ngl: 43
+    threads: 16
+    extra_flags:
+      - "--flash-attn"
+    # For researcher, consider higher ctx and models with good long-context
+
+# Global settings
+data_dir: "~/.llauncher"
+log_dir: "~/.llauncher/logs"
+pid_dir: "~/.llauncher/pids"
+cache_dir: "~/.llauncher/cache"
