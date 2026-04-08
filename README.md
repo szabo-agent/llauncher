@@ -20,7 +20,7 @@ Each agent runs on its own port with tailored parameters like context size, GPU 
 # Clone or create in project dir
 python3 -m venv venv
 source venv/bin/activate
-pip install pyyaml psutil rich typer
+pip install pyyaml psutil rich typer textual
 chmod +x llauncher
 ```
 
