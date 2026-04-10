@@ -1,4 +1,7 @@
-llama_server_bin: llama-server
+llama_server_bin: /usr/bin/llama-server
+swap_bin: /home/linuxbrew/.linuxbrew/bin/llama-swap
+swap_port: 8080
+use_builtin_proxy: true
 base_port: 8080
 default_ctx: 32768
 default_ngl: 43
@@ -15,22 +18,24 @@ agents:
     extra_flags:
     - --temp 1.0 --top-p 1.0 --top-k 0 --slot-save-path ~/.llama-slots --cache-type-k
       q8_0 --cache-type-v q8_0 --host 0.0.0.0 --device Vulkan0 -fa on
+    persistent: true
   coder:
-    model: /home/dave/models/deepseek-coder-v2.Q4_K_M.gguf
+    model: /home/dave/models/Devstral-Small-2-24B-Instruct-2512-Q4_K_S.gguf
     port: 8082
-    ctx_size: 16384
+    ctx_size: 135072
     ngl: 99
-    threads: 8
-    extra_flags:
-    - --flash-attn
-  researcher:
-    model: /home/dave/models/Llama-3.2-11B-Vision-Instruct.Q4_K_M.gguf
-    port: 8083
-    ctx_size: 32768
-    ngl: 43
     threads: 16
-    extra_flags:
-    - --flash-attn
+    extra_flags: --slot-save-path ~/.llama-slots --cache-type-k q8_0 --cache-type-v
+      q8_0 --device Vulkan0 -fa on
+    idle_timeout: 300
+  researcher:
+    model: /home/dave/models/nvidia_Nemotron-3-Nano-4B-Q8_0.gguf
+    port: 8083
+    ctx_size: 131000
+    ngl: 99
+    threads: 16
+    extra_flags: --temp 1.0 --top-k 64 --top-p 0.95 --device Vulkan0
+    idle_timeout: 60
 data_dir: /home/dave/.llauncher
 log_dir: /home/dave/.llauncher/logs
 pid_dir: /home/dave/.llauncher/pids
