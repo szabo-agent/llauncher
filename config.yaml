@@ -1,7 +1,5 @@
 llama_server_bin: /usr/bin/llama-server
-swap_bin: /home/linuxbrew/.linuxbrew/bin/llama-swap
 swap_port: 8080
-use_builtin_proxy: true
 base_port: 8080
 default_ctx: 32768
 default_ngl: 43
@@ -10,32 +8,38 @@ default_host: 0.0.0.0
 models_dir: /home/dave/models
 agents:
   brain:
-    model: /home/dave/models/gpt-oss-20b-F16.gguf
+    model: /home/dave/models/Devstral-Small-2-24B-Instruct-2512-Q4_K_S.gguf
     port: 8081
-    ctx_size: 128000
+    ctx_size: 100000
     ngl: 99
     threads: 12
-    extra_flags:
-    - --temp 1.0 --top-p 1.0 --top-k 0 --slot-save-path ~/.llama-slots --cache-type-k
-      q8_0 --cache-type-v q8_0 --host 0.0.0.0 --device Vulkan0 -fa on
-    persistent: true
+    extra_flags: --slot-save-path ~/.llama-slots --cache-type-k q8_0 --cache-type-v
+      q8_0 -fa 1 --no-mmap --temp 0.7 --top-p 1.0 --min-p 0.01
   coder:
-    model: /home/dave/models/Devstral-Small-2-24B-Instruct-2512-Q4_K_S.gguf
+    model: /home/dave/models/Qwen3-Coder-Next-UD-Q4_K_XL.gguf
     port: 8082
-    ctx_size: 135072
+    ctx_size: 262144
     ngl: 99
     threads: 16
-    extra_flags: --slot-save-path ~/.llama-slots --cache-type-k q8_0 --cache-type-v
-      q8_0 --device Vulkan0 -fa on
+    extra_flags: --temp 1.0 --top-p 0.95 --top-k 40 --min-p 0.01 --slot-save-path
+      ~/.llama-slots --cache-type-k q8_0 --cache-type-v q8_0 -fa 1 --no-mmap
     idle_timeout: 300
   researcher:
-    model: /home/dave/models/nvidia_Nemotron-3-Nano-4B-Q8_0.gguf
+    model: /home/dave/models/gpt-oss-20b-F16.gguf
     port: 8083
-    ctx_size: 131000
+    ctx_size: 128000
     ngl: 99
     threads: 16
-    extra_flags: --temp 1.0 --top-k 64 --top-p 0.95 --device Vulkan0
+    extra_flags: --temp 1 --top-p 1 --top-k 0 -fa 1 --no-mmap
     idle_timeout: 60
+  megamind:
+    model: /home/dave/models/Llama-3.3-70B-Instruct-UD-Q4_K_XL.gguf
+    port: 8084
+    ctx_size: 64000
+    ngl: 99
+    threads: 8
+    extra_flags: --temp 1.0 --top-p 0.95 --top-k 20 --slot-save-path ~/.llama-slots
+      --cache-type-k q4_0 --cache-type-v q4_0 -fa on
 data_dir: /home/dave/.llauncher
 log_dir: /home/dave/.llauncher/logs
 pid_dir: /home/dave/.llauncher/pids

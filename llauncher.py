@@ -74,8 +74,6 @@ def load_config() -> Dict[str, Any]:
             config[key] = Path(config[key]).expanduser()
     if "llama_server_bin" in config:
         config["llama_server_bin"] = str(Path(config["llama_server_bin"]).expanduser())
-    if "swap_bin" in config:
-        config["swap_bin"] = str(Path(config["swap_bin"]).expanduser())
     for agent_config in config.get("agents", {}).values():
         if "model" in agent_config:
             agent_config["model"] = str(Path(agent_config["model"]).expanduser())
@@ -99,10 +97,6 @@ def save_config(config: Dict[str, Any], config_path: str = CONFIG_PATH) -> bool:
                 save_data[k] = v
         with open(out_path, "w") as f:
             yaml.safe_dump(save_data, f, sort_keys=False, indent=2)
-        try:
-            generate_swap_config(config)
-        except Exception:
-            pass
         return True
     except Exception as e:
         console.print(f"[red]Failed to save config: {e}[/red]")
@@ -217,255 +211,121 @@ def build_server_command(config: Dict, agent: str, agent_config: Dict) -> List[s
     return cmd
 
 
-# ── llama-swap config generation ──────────────────────────────────────────────
+# ── VRAM helpers ─────────────────────────────────────────────────────────────
 
-def generate_swap_config(config: Dict) -> Path:
-    """Generate {data_dir}/llama-swap.yaml from agents config."""
-    data_dir = config.get("data_dir", Path("~/.llauncher").expanduser())
-    if isinstance(data_dir, str):
-        data_dir = Path(data_dir).expanduser()
-    out_path = data_dir / "llama-swap.yaml"
-
-    bin_name = config.get("llama_server_bin", "/usr/bin/llama-server")
-    swap_data: Dict[str, Any] = {
-        "healthCheckTimeout": 300,
-        "startPort": 10000,
-        "models": {},
-    }
-
-    for agent, ac in config.get("agents", {}).items():
-        model = ac.get("model", "")
-        ctx = ac.get("ctx_size", config.get("default_ctx", 32768))
-        ngl = ac.get("ngl", config.get("default_ngl", 43))
-        threads = ac.get("threads", config.get("default_threads", 8))
-
-        ef = ac.get("extra_flags", [])
-        if isinstance(ef, str):
-            ef_parts = shlex.split(ef)
-        else:
-            ef_parts = []
-            for flag in ef:
-                ef_parts.extend(shlex.split(str(flag)))
-
-        # Strip --host (backend always listens on 127.0.0.1 for llama-swap)
-        filtered: List[str] = []
-        skip_next = False
-        for part in ef_parts:
-            if skip_next:
-                skip_next = False
-                continue
-            if part == "--host":
-                skip_next = True
-                continue
-            filtered.append(os.path.expanduser(part) if part.startswith("~") else part)
-
-        parts = [
-            bin_name, "--model", str(model),
-            "-c", str(ctx),
-            "--port", "${PORT}",
-            "-ngl", str(ngl),
-            "-t", str(threads),
-            "--host", "127.0.0.1",
-        ] + filtered + ["--cont-batching", "--no-mmap", "--metrics"]
-
-        # Build cmd string; quote everything except the ${PORT} literal
-        cmd_parts = [
-            "${PORT}" if p == "${PORT}" else shlex.quote(str(p))
-            for p in parts
-        ]
-        model_entry: Dict[str, Any] = {"cmd": " ".join(cmd_parts)}
-        idle = ac.get("idle_timeout")
-        if idle is not None:
-            model_entry["ttl"] = int(idle)
-        swap_data["models"][agent] = model_entry
-
-    # Build groups so agents can coexist instead of fighting each other.
-    # - persistent agents: swap=false, exclusive=false, persistent=true
-    #   → always stay loaded; other groups can't unload them
-    # - ephemeral agents: swap=false, exclusive=false
-    #   → all can run simultaneously; TTL handles idle unloading
-    # Without explicit groups, llama-swap defaults to swap=true, exclusive=true
-    # which causes every model load to unload every other model.
-    all_agents = list(config.get("agents", {}).items())
-    persistent = [ag for ag, ac in all_agents if ac.get("persistent")]
-    ephemeral  = [ag for ag, ac in all_agents if not ac.get("persistent")]
-
-    groups: Dict[str, Any] = {}
-    if persistent:
-        groups["persistent-agents"] = {
-            "swap": False,
-            "exclusive": False,
-            "persistent": True,
-            "members": persistent,
-        }
-    if ephemeral:
-        groups["ephemeral-agents"] = {
-            "swap": True,       # only one ephemeral loaded at a time
-            "exclusive": False, # but never unload persistent agents
-            "members": ephemeral,
-        }
-    if groups:
-        swap_data["groups"] = groups
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w") as f:
-        yaml.safe_dump(swap_data, f, sort_keys=False, indent=2, default_flow_style=False)
-    return out_path
+def _fmt_gb(n_bytes: int) -> str:
+    return f"{n_bytes / (1024 ** 3):.1f}G"
 
 
-# ── llama-swap process helpers ────────────────────────────────────────────────
-
-def get_swap_pid_path(config: Dict) -> Path:
-    pid_dir = config.get("pid_dir", Path("~/.llauncher/pids").expanduser())
-    if isinstance(pid_dir, str):
-        pid_dir = Path(pid_dir).expanduser()
-    pid_dir.mkdir(parents=True, exist_ok=True)
-    return pid_dir / "llama-swap.pid"
-
-
-def get_swap_log_path(config: Dict) -> Path:
-    log_dir = config.get("log_dir", Path("~/.llauncher/logs").expanduser())
-    if isinstance(log_dir, str):
-        log_dir = Path(log_dir).expanduser()
-    log_dir.mkdir(parents=True, exist_ok=True)
-    return log_dir / "llama-swap.log"
-
-
-def is_swap_running(config: Dict) -> bool:
-    pid_path = get_swap_pid_path(config)
-    if not pid_path.exists():
-        return False
+def gguf_size_str(model_path: Path) -> str:
+    """Return the GGUF file size formatted as e.g. '14.3G'."""
     try:
-        with open(pid_path) as f:
-            pid = int(f.read().strip())
-        proc = psutil.Process(pid)
-        return "llama-swap" in " ".join(proc.cmdline()).lower()
-    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, FileNotFoundError):
-        if pid_path.exists():
-            pid_path.unlink()
-        return False
+        return _fmt_gb(model_path.stat().st_size)
+    except Exception:
+        return "—"
 
 
-def get_swap_url(config: Dict) -> str:
+def get_vram_by_pid() -> Dict[int, int]:
+    """Run 'rocm-smi -d 0 --showpids' and return {pid: vram_bytes}.
+
+    Output format (relevant line):
+      PID    PROCESS NAME    GPU(s)    VRAM USED    SDMA USED    CU OCCUPANCY
+      12345  llama-server    1         14924914688  0            UNKNOWN
+    """
+    result: Dict[int, int] = {}
+    try:
+        out = subprocess.check_output(
+            ["rocm-smi", "-d", "0", "--showpids"],
+            timeout=2, stderr=subprocess.DEVNULL,
+        ).decode()
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[0].isdigit():
+                try:
+                    result[int(parts[0])] = int(parts[3])
+                except (ValueError, IndexError):
+                    pass
+    except Exception:
+        pass
+    return result
+
+
+def get_agent_vram(config: Dict) -> Dict[str, int]:
+    """Map agent names to actual VRAM bytes from rocm-smi.
+
+    Matches each GPU process to an agent by looking for the agent's model path
+    in the process cmdline (llama-server always has -m <model_path>).
+    Returns only agents that are currently consuming GPU memory.
+    """
+    vram_by_pid = get_vram_by_pid()
+    if not vram_by_pid:
+        return {}
+    agents = config.get("agents", {})
+    result: Dict[str, int] = {}
+    for pid, vram in vram_by_pid.items():
+        try:
+            cmdline = " ".join(psutil.Process(pid).cmdline())
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        for ag, ac in agents.items():
+            model_path = str(ac.get("model", ""))
+            if model_path and model_path in cmdline:
+                result[ag] = vram
+                break
+    return result
+
+
+def get_proxy_url(config: Dict) -> str:
     return f"http://localhost:{config.get('swap_port', 8080)}"
 
 
-def start_swap(config: Dict, silent: bool = False) -> bool:
-    """Start the llama-swap process. Returns True on success."""
-    if is_swap_running(config):
-        if not silent:
-            console.print("[yellow]llama-swap is already running.[/yellow]")
-        return True
-
-    swap_yaml = generate_swap_config(config)
-    swap_bin = config.get("swap_bin", "llama-swap")
-    swap_port = config.get("swap_port", 8080)
-    log_path = get_swap_log_path(config)
-    pid_path = get_swap_pid_path(config)
-
-    cmd = [str(swap_bin), "--config", str(swap_yaml), "--listen", f"localhost:{swap_port}", "--watch-config"]
+def is_proxy_port_serving(config: Dict) -> bool:
+    """True if anything is already accepting connections on the proxy port."""
+    port = config.get("swap_port", 8080)
     try:
-        with open(log_path, "w") as log_file:
-            process = subprocess.Popen(
-                cmd,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        save_pid(pid_path, process.pid)
-        if not silent:
-            console.print(Panel(
-                f"[green]PID:[/green] {process.pid}   "
-                f"[blue]URL:[/blue] http://localhost:{swap_port}\n"
-                f"[dim]Config: {swap_yaml}[/dim]\n"
-                f"[dim]Log: {log_path}[/dim]",
-                title="[green]✓ llama-swap started[/green]",
-                border_style="green",
-            ))
-        return True
-    except FileNotFoundError:
-        if not silent:
-            console.print("[red]llama-swap binary not found. Install: paru -S llama-swap[/red]")
-        return False
-    except Exception as e:
-        if not silent:
-            console.print(f"[red]Failed to start llama-swap: {e}[/red]")
-        return False
-
-
-def stop_swap(config: Dict, silent: bool = False) -> bool:
-    """Stop the llama-swap process. Returns True on success."""
-    pid_path = get_swap_pid_path(config)
-    pid = read_pid(pid_path)
-    if not pid:
-        if not silent:
-            console.print("[dim]llama-swap is not running.[/dim]")
-        return True
-    try:
-        proc = psutil.Process(pid)
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except psutil.TimeoutExpired:
-            proc.kill()
-        if pid_path.exists():
-            pid_path.unlink()
-        if not silent:
-            console.print("[green]✓ llama-swap stopped.[/green]")
-        return True
-    except psutil.NoSuchProcess:
-        if pid_path.exists():
-            pid_path.unlink()
-        return True
-    except Exception as e:
-        if not silent:
-            console.print(f"[red]Error stopping llama-swap: {e}[/red]")
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except Exception:
         return False
 
 
 # ── Orphan detection ─────────────────────────────────────────────────────────
 
 def find_orphaned_backends(config: Dict) -> List[Dict]:
-    """Find llama-server processes on backend ports not managed by llama-swap.
+    """Find llama-server processes on agent ports that we have no PID file for.
 
-    llama-swap assigns backends starting at startPort (10000).  Any llama-server
-    listening in that range that isn't a child of the current llama-swap process
-    is an orphan that will conflict with a model load.
+    These are stale processes from a previous session that will conflict with
+    a fresh start_agent() call on the same port.
 
     Returns list of dicts: {pid, port, name}
     """
-    start_port = 10000  # must match generate_swap_config startPort
-    n_agents = len(config.get("agents", {}))
-    port_range = set(range(start_port, start_port + max(n_agents + 4, 10)))
-
-    # Collect PIDs that are managed by the running llama-swap
-    swap_managed: set = set()
-    swap_pid = read_pid(get_swap_pid_path(config))
-    if swap_pid:
-        try:
-            parent = psutil.Process(swap_pid)
-            swap_managed = {c.pid for c in parent.children(recursive=True)}
-            swap_managed.add(swap_pid)
-        except psutil.NoSuchProcess:
-            pass
+    agent_ports = {
+        ac.get("port"): ag
+        for ag, ac in config.get("agents", {}).items()
+        if ac.get("port")
+    }
+    our_pids: set = set()
+    for ag in config.get("agents", {}):
+        pid = read_pid(get_pid_path(config, ag))
+        if pid:
+            our_pids.add(pid)
 
     orphans: List[Dict] = []
     try:
         for conn in psutil.net_connections(kind="tcp"):
-            if conn.laddr.port not in port_range:
+            if conn.laddr.port not in agent_ports:
                 continue
             if conn.status != "LISTEN":
                 continue
-            if not conn.pid or conn.pid in swap_managed:
+            if not conn.pid or conn.pid in our_pids:
                 continue
             try:
                 proc = psutil.Process(conn.pid)
-                cmdline = " ".join(proc.cmdline())
-                if "llama-server" in cmdline or "llama-swap" in cmdline:
+                if "llama-server" in " ".join(proc.cmdline()):
                     orphans.append({
                         "pid": conn.pid,
                         "port": conn.laddr.port,
-                        "name": proc.name(),
+                        "name": agent_ports[conn.laddr.port],
                     })
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
@@ -943,26 +803,33 @@ class _ReuseAddrTCPServer(socketserver.ThreadingTCPServer):
 
 
 class LLauncherBuiltinProxy:
-    """Thread-based HTTP proxy that replaces the external llama-swap binary."""
+    """Thread-based HTTP proxy for routing inference requests to llama-server agents."""
 
     def __init__(self, config: Dict) -> None:
         self.config = config
         self._server: Optional[_ReuseAddrTCPServer] = None
         self._thread: Optional[threading.Thread] = None
 
-    def start(self, port: int) -> bool:
+    def _bind(self, port: int) -> Optional[_ReuseAddrTCPServer]:
+        """Wire up the handler and create the TCP server. Returns None on failure."""
         _ProxyHandler.proxy = self
         try:
-            self._server = _ReuseAddrTCPServer(("", port), _ProxyHandler)
-            self._thread = threading.Thread(
-                target=self._server.serve_forever,
-                name="llauncher-proxy",
-                daemon=True,
-            )
-            self._thread.start()
-            return True
+            return _ReuseAddrTCPServer(("", port), _ProxyHandler)
         except Exception:
+            return None
+
+    def start(self, port: int) -> bool:
+        server = self._bind(port)
+        if server is None:
             return False
+        self._server = server
+        self._thread = threading.Thread(
+            target=server.serve_forever,
+            name="llauncher-proxy",
+            daemon=True,
+        )
+        self._thread.start()
+        return True
 
     def stop(self) -> None:
         if self._server:
@@ -978,26 +845,30 @@ def is_builtin_proxy_running() -> bool:
     return _builtin_proxy is not None and _builtin_proxy.is_alive()
 
 
+def is_proxy_running(config: Dict) -> bool:
+    """True if the proxy is up — either in-process or as an external service."""
+    return is_builtin_proxy_running() or is_proxy_port_serving(config)
+
+
 def start_builtin_proxy(config: Dict, silent: bool = False) -> bool:
+    """Start the proxy in-process. No-ops if anything is already serving the port."""
     global _builtin_proxy
     if is_builtin_proxy_running():
         return True
-    port = config.get("swap_port", 8080)
-    # If the external llama-swap process is running on the same port, stop it first.
-    if is_swap_running(config):
+    if is_proxy_port_serving(config):
         if not silent:
-            console.print("[yellow]Stopping external llama-swap to free port…[/yellow]")
-        stop_swap(config, silent=True)
-        time.sleep(0.5)  # give the OS a moment to release the port
+            console.print(f"[green]● Proxy already running on :{config.get('swap_port', 8080)} (external service)[/green]")
+        return True
+    port = config.get("swap_port", 8080)
     proxy = LLauncherBuiltinProxy(config)
     ok = proxy.start(port)
     if ok:
         _builtin_proxy = proxy
         if not silent:
-            console.print(f"[green]✓ Built-in proxy started on :{port}[/green]")
+            console.print(f"[green]✓ Proxy started on :{port}[/green]")
     else:
         if not silent:
-            console.print(f"[red]✗ Failed to start built-in proxy on :{port} (port still in use?)[/red]")
+            console.print(f"[red]✗ Failed to start proxy on :{port} (port in use?)[/red]")
     return ok
 
 
@@ -1328,43 +1199,77 @@ def clear_cache(
 
 # ── Server (llama-swap) commands ─────────────────────────────────────────────
 
-server_app = typer.Typer(name="server", help="Manage the llama-swap server process.")
-app.add_typer(server_app, name="server")
+proxy_app = typer.Typer(name="proxy", help="Manage the llauncher proxy service.")
+app.add_typer(proxy_app, name="proxy")
 
 
-@server_app.command("start")
-def server_start():
-    """Generate llama-swap config and start the swap server."""
+@proxy_app.command("serve")
+def proxy_serve():
+    """Run the proxy in the foreground — use this as the systemd ExecStart."""
+    import signal
     config = load_config()
-    start_swap(config)
+    port = config.get("swap_port", 8080)
+
+    # Auto-start persistent agents before opening the port
+    for ag, ac in config.get("agents", {}).items():
+        if ac.get("persistent"):
+            console.print(f"[cyan]Starting persistent agent: {ag}[/cyan]")
+            start_agent(config, ag, verbose=False, silent=False)
+
+    proxy = LLauncherBuiltinProxy(config)
+    server = proxy._bind(port)
+    if server is None:
+        console.print(f"[red]✗ Cannot bind :{port} (already in use?)[/red]")
+        raise typer.Exit(1)
+
+    console.print(f"[green]● llauncher proxy listening on :{port}[/green]")
+
+    def _shutdown(signum, frame):
+        console.print("\n[yellow]Shutting down…[/yellow]")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    server.server_close()
 
 
-@server_app.command("stop")
-def server_stop():
-    """Stop the llama-swap server."""
+@proxy_app.command("status")
+def proxy_status():
+    """Show whether the proxy is running."""
     config = load_config()
-    stop_swap(config)
+    port = config.get("swap_port", 8080)
+    if is_proxy_port_serving(config):
+        console.print(f"[green]● proxy running on :{port}[/green]")
+        running = get_running_models(get_proxy_url(config)) or {}
+        for ag, state in running.items():
+            console.print(f"  [cyan]{ag}[/cyan]  {state}")
+    else:
+        console.print(f"[dim red]○ proxy not running on :{port}[/dim red]")
 
 
-@server_app.command("install")
-def server_install():
-    """Install llama-swap as a systemd user service (enables on login)."""
-    config = load_config()
-    swap_yaml = generate_swap_config(config)
-    swap_bin = config.get("swap_bin", "llama-swap")
-    swap_port = config.get("swap_port", 8080)
+@proxy_app.command("install")
+def proxy_install():
+    """Install llauncher-proxy as a systemd user service that starts on login."""
+    # Use the venv Python + script path so the service works regardless of
+    # whether 'llauncher' is on PATH or only run via 'python llauncher.py'.
+    script = Path(sys.argv[0]).resolve()
+    exec_start = f"{sys.executable} {script} proxy serve"
 
     service_dir = Path("~/.config/systemd/user").expanduser()
     service_dir.mkdir(parents=True, exist_ok=True)
-    service_path = service_dir / "llama-swap.service"
+    service_path = service_dir / "llauncher-proxy.service"
 
     unit = (
         "[Unit]\n"
-        "Description=llama-swap model manager\n"
+        "Description=llauncher proxy\n"
         "After=default.target\n\n"
         "[Service]\n"
         "Type=simple\n"
-        f"ExecStart={swap_bin} --config {swap_yaml} --listen localhost:{swap_port} --watch-config\n"
+        f"WorkingDirectory={script.parent}\n"
+        f"ExecStart={exec_start}\n"
         "Restart=on-failure\n"
         "RestartSec=5\n\n"
         "[Install]\n"
@@ -1375,14 +1280,15 @@ def server_install():
 
     try:
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        subprocess.run(["systemctl", "--user", "enable", "llama-swap"], check=True)
-        console.print("[green]✓ Service enabled.[/green]")
-        console.print("[blue]Start now:[/blue] systemctl --user start llama-swap")
+        subprocess.run(["systemctl", "--user", "enable", "llauncher-proxy"], check=True)
+        console.print("[green]✓ Service enabled — starts automatically on login.[/green]")
+        subprocess.run(["systemctl", "--user", "start", "llauncher-proxy"], check=True)
+        console.print("[green]✓ Service started.[/green]")
     except subprocess.CalledProcessError as e:
-        console.print(f"[yellow]systemctl step failed: {e}. Run manually:[/yellow]")
+        console.print(f"[yellow]systemctl step failed: {e}[/yellow]")
         console.print("  systemctl --user daemon-reload")
-        console.print("  systemctl --user enable llama-swap")
-        console.print("  systemctl --user start llama-swap")
+        console.print("  systemctl --user enable llauncher-proxy")
+        console.print("  systemctl --user start llauncher-proxy")
 
 
 # ── Setup helpers ─────────────────────────────────────────────────────────────
@@ -1390,7 +1296,6 @@ def server_install():
 def create_default_config(config_path: Path) -> None:
     default: Dict[str, Any] = {
         "llama_server_bin": "llama-server",
-        "swap_bin": "llama-swap",
         "swap_port": 8080,
         "base_port": 8080, "default_ctx": 32768,
         "default_ngl": 43, "default_threads": 8,
@@ -1965,21 +1870,23 @@ class LLauncherTUI(App):
         self._metric_snapshots: Dict[str, tuple] = {}
         # EMA smoothed rates: agent -> (gen_toks_ema, pp_toks_ema)
         self._rate_ema: Dict[str, tuple] = {}
-        self._swap_fail_count: int = 0  # consecutive /running failures
+        self._swap_fail_count: int = 0
+        self._last_msg_id: Optional[str] = None  # change detection for refresh_messages
         self._setup_table()
         self._setup_messages_table()
         self.refresh_status()
         self.set_interval(3.0, self.refresh_status)
         self.set_interval(1.0, self.refresh_metrics)
         self.set_interval(2.0, self.refresh_messages)
-        # Auto-start built-in proxy when configured
-        config = load_config()
-        if config.get("use_builtin_proxy"):
-            self._start_swap_worker()
+        # Start the proxy in-process if nothing is already serving the port
+        # (if the systemd service is running we just connect to it instead)
+        self._start_proxy_worker()
 
     def on_unmount(self) -> None:
-        if is_builtin_proxy_running():
-            stop_builtin_proxy(silent=True)
+        # The in-process proxy runs as a daemon thread — it exits with the process
+        # automatically. Explicitly stopping it here would free port 8080 before
+        # the process fully exits, which can cause a brief gap. Leave it alone.
+        pass
 
     def _setup_table(self) -> None:
         table = self.query_one("#agent-table", DataTable)
@@ -1992,6 +1899,7 @@ class LLauncherTUI(App):
         table.add_column("Reqs", key="kv", width=6)
         table.add_column("Model", key="model")
         table.add_column("CTX", key="ctx", width=7)
+        table.add_column("VRAM", key="vram", width=8)
 
     def _setup_messages_table(self) -> None:
         table = self.query_one("#msg-table", DataTable)
@@ -2014,8 +1922,8 @@ class LLauncherTUI(App):
                     yield Button("■ Unload", id="btn-stop")
                     yield Button("↺ Reload", id="btn-restart")
                     yield Button("🔒 Persist", id="btn-toggle-persist")
-                    yield Button("▶ Swap On", id="btn-swap-start")
-                    yield Button("■ Swap Off", id="btn-swap-stop")
+                    yield Button("▶ Proxy On", id="btn-swap-start")
+                    yield Button("■ Proxy Off", id="btn-swap-stop")
                     yield Button("⚠ Kill Orphans", id="btn-kill-orphans")
                     yield Button("⟳ Refresh", id="btn-refresh")
                     yield Button("⚙ Configure", id="btn-configure")
@@ -2043,7 +1951,7 @@ class LLauncherTUI(App):
 
     @work(thread=True)
     def refresh_status(self) -> None:
-        """Poll llama-swap API in a background thread, then update the UI."""
+        """Poll the proxy API in a background thread, then update the UI."""
         try:
             config = load_config()
         except Exception:
@@ -2051,49 +1959,42 @@ class LLauncherTUI(App):
 
         agents = config.get("agents", {})
         agent_names = list(agents)
-        swap_url = get_swap_url(config)
+        swap_url = get_proxy_url(config)
         swap_port = config.get("swap_port", 8080)
 
-        # Source of truth: probe the API directly.
-        # For the built-in proxy we can short-circuit to an in-process check
-        # first, then still poll the HTTP API for the running-models list.
-        if config.get("use_builtin_proxy"):
-            if not is_builtin_proxy_running():
-                running_models = None
-                self._swap_fail_count += 1
-            else:
-                running_models = get_running_models(swap_url)
-                self._swap_fail_count = 0
-        else:
-            # External llama-swap: probe the API directly (handles externally-started swap).
-            # Use a consecutive failure counter so a single timeout during model
-            # swapping doesn't flash SWAP DOWN in the UI.
+        # Check proxy liveness before attempting HTTP — avoids a 3s timeout when
+        # the proxy is down. In-process check is instant; port check is ≤0.5s.
+        if is_proxy_running(config):
             running_models = get_running_models(swap_url)
             if running_models is None:
                 self._swap_fail_count += 1
             else:
                 self._swap_fail_count = 0
-        # Only declare swap down after 2 consecutive failures (avoids transient flash
-        # while a model is being loaded/unloaded)
+        else:
+            running_models = None
+            self._swap_fail_count += 1
+
+        # Tolerate up to 2 consecutive failures before declaring proxy down
+        # (avoids a transient flash while a model is loading/unloading)
         swap_running = running_models is not None or self._swap_fail_count < 2
 
         orphans = find_orphaned_backends(config)
 
-        # Don't probe /upstream/{model}/slots or /metrics while any swap is in
-        # progress.  Those proxy endpoints are interpreted by llama-swap as a
-        # request to LOAD the model, which causes the "loaded-then-immediately-
-        # unloaded" race: the pending slots GET re-triggers the previous model
-        # after the new one finishes loading.
+        # Skip /slots and /metrics polls while a load/unload is in progress —
+        # the proxy interprets those GET requests as a trigger to start the agent.
         any_transient = bool(self._agent_transients)
 
         rows = []
         for ag in agent_names:
             ac = agents[ag]
-            model = Path(ac.get("model", "")).name
+            model_path = Path(ac.get("model", ""))
+            model = model_path.name
             ctx_val = ac.get("ctx_size", config.get("default_ctx"))
             ctx_str = f"{ctx_val // 1024}K" if isinstance(ctx_val, int) else str(ctx_val or "—")
             api_status = (running_models or {}).get(ag) if swap_running else None
             persistent = bool(ac.get("persistent"))
+
+            vram_str = gguf_size_str(model_path)
 
             slots_info = None
             if api_status == "ready" and not any_transient:
@@ -2110,7 +2011,7 @@ class LLauncherTUI(App):
                 pp_str  = f"{pp_ema:.1f}"  if pp_ema  > 0 else "—"
                 kv_str  = str(int(round(req_ema))) if req_ema > 0 else "—"
 
-            rows.append((ag, api_status, persistent, slots_info, gen_str, pp_str, kv_str, model, ctx_str))
+            rows.append((ag, api_status, persistent, slots_info, gen_str, pp_str, kv_str, model, ctx_str, vram_str))
 
         def update_ui() -> None:
             # Swap status indicator
@@ -2123,16 +2024,15 @@ class LLauncherTUI(App):
                     f"  [dim]— press K to kill[/dim]"
                 )
             elif swap_running:
-                proxy_label = "proxy" if config.get("use_builtin_proxy") else "llama-swap"
+                svc_label = " [dim](service)[/dim]" if not is_builtin_proxy_running() else ""
                 swap_widget.update(
-                    f"[bold green]● {proxy_label} running[/bold green]"
+                    f"[bold green]● proxy running[/bold green]{svc_label}"
                     f"  [dim]localhost:{swap_port}[/dim]"
                 )
             else:
-                proxy_label = "proxy" if config.get("use_builtin_proxy") else "llama-swap"
                 swap_widget.update(
-                    f"[dim red]○ {proxy_label} stopped[/dim red]"
-                    "  [dim]press Swap On to start[/dim]"
+                    f"[dim red]○ proxy stopped[/dim red]"
+                    "  [dim]press Proxy On to start[/dim]"
                 )
 
             table = self.query_one("#agent-table", DataTable)
@@ -2141,7 +2041,7 @@ class LLauncherTUI(App):
 
             table.clear()
             self._agent_list = agent_names[:]
-            for ag, api_status, persistent, slots_info, gen_str, pp_str, kv_str, model, ctx_str in rows:
+            for ag, api_status, persistent, slots_info, gen_str, pp_str, kv_str, model, ctx_str, vram_str in rows:
                 mode_text = (
                     Text("🔒 Persistent", style="bold magenta")
                     if persistent else Text("⟳ Ephemeral", style="dim")
@@ -2165,6 +2065,7 @@ class LLauncherTUI(App):
                     Text(kv_str, style="blue"),
                     Text(model, style="magenta"),
                     Text(ctx_str, style="green"),
+                    Text(vram_str, style="dim"),
                     key=ag,
                 )
             if 0 <= saved_cursor < table.row_count:
@@ -2174,7 +2075,7 @@ class LLauncherTUI(App):
                 log_select = self.query_one("#log-agent-select", Select)
                 try:
                     log_select.set_options(
-                        [(ag, ag) for ag in agent_names] + [("llama-swap (server log)", "llama-swap")]
+                        [(ag, ag) for ag in agent_names]
                     )
                 except Exception:
                     pass
@@ -2194,7 +2095,7 @@ class LLauncherTUI(App):
         if self._agent_transients:
             return  # skip during load/unload to avoid triggering model loads
 
-        swap_url = get_swap_url(config)
+        swap_url = get_proxy_url(config)
         agent_names = list(config.get("agents", {}))
         now = time.monotonic()
         updates: Dict[str, tuple] = {}
@@ -2216,33 +2117,25 @@ class LLauncherTUI(App):
             prev = self._metric_snapshots.get(ag)
             gen_rate = 0.0
             pp_rate  = 0.0
+            if prev is not None:
+                p_tok_pred, p_pred_secs, p_prompt_toks, p_prompt_secs, p_time = prev
+                delta_t  = now - p_time
+                delta_dur = pred_secs - p_pred_secs
+                delta_pe  = prompt_secs - p_prompt_secs
+
             if gen_gauge >= 0:
-                # Prefer the server-computed rate gauge (most accurate)
                 gen_rate = gen_gauge
             elif prev is not None:
-                # Fall back: delta tokens / delta inference time (or wall-clock)
-                p_tok_pred, p_pred_secs, p_prompt_toks, p_prompt_secs, p_time = prev
-                delta_t   = now - p_time
                 delta_gen = tok_pred - p_tok_pred
-                delta_dur = pred_secs - p_pred_secs
                 if delta_gen >= 0:
-                    if delta_dur > 0:
-                        gen_rate = delta_gen / delta_dur
-                    elif delta_t > 0:
-                        gen_rate = delta_gen / delta_t
+                    gen_rate = delta_gen / delta_dur if delta_dur > 0 else (delta_gen / delta_t if delta_t > 0 else 0.0)
 
             if pp_gauge >= 0:
                 pp_rate = pp_gauge
             elif prev is not None:
-                p_tok_pred, p_pred_secs, p_prompt_toks, p_prompt_secs, p_time = prev
-                delta_t   = now - p_time
-                delta_pp  = prompt_toks - p_prompt_toks
-                delta_pe  = prompt_secs - p_prompt_secs
+                delta_pp = prompt_toks - p_prompt_toks
                 if delta_pp >= 0:
-                    if delta_pe > 0:
-                        pp_rate = delta_pp / delta_pe
-                    elif delta_t > 0 and delta_pp > 0:
-                        pp_rate = delta_pp / delta_t
+                    pp_rate = delta_pp / delta_pe if delta_pe > 0 else (delta_pp / delta_t if delta_t > 0 else 0.0)
 
             self._metric_snapshots[ag] = (tok_pred, pred_secs, prompt_toks, prompt_secs, now)
 
@@ -2254,9 +2147,10 @@ class LLauncherTUI(App):
             new_req = alpha * reqs     + (1 - alpha) * prev_ema[2]
             updates[ag] = (new_gen, new_pp, new_req, kv_ratio)
 
+        agent_vram = get_agent_vram(config)
+
         def apply():
             self._rate_ema.update(updates)
-            # Refresh table cells in-place without a full clear/rebuild
             try:
                 table = self.query_one("#agent-table", DataTable)
                 for ag, (gen_ema, pp_ema, req_ema, kv_r) in updates.items():
@@ -2267,6 +2161,13 @@ class LLauncherTUI(App):
                         table.update_cell(ag, "toks", Text(gen_str, style="yellow"), update_width=False)
                         table.update_cell(ag, "pp",   Text(pp_str,  style="cyan"),   update_width=False)
                         table.update_cell(ag, "kv",   Text(req_str, style="blue"),   update_width=False)
+                    except Exception:
+                        pass
+                # Update VRAM from rocm-smi for all known agents
+                for ag, vram_bytes in agent_vram.items():
+                    vram_str = _fmt_gb(vram_bytes)
+                    try:
+                        table.update_cell(ag, "vram", Text(vram_str, style="bold green"), update_width=False)
                     except Exception:
                         pass
             except Exception:
@@ -2291,8 +2192,8 @@ class LLauncherTUI(App):
             "btn-stop": self.action_stop_selected,
             "btn-restart": self.action_restart_selected,
             "btn-toggle-persist": self.action_toggle_persistent,
-            "btn-swap-start": self._start_swap_worker,
-            "btn-swap-stop": self._stop_swap_worker,
+            "btn-swap-start": self._start_proxy_worker,
+            "btn-swap-stop": self._stop_proxy_worker,
             "btn-kill-orphans": self.action_kill_orphans,
             "btn-configure": self.action_configure,
             "btn-open-configure": self.action_configure,
@@ -2307,7 +2208,11 @@ class LLauncherTUI(App):
     @work(thread=True)
     def refresh_messages(self) -> None:
         """Update the Messages tab from the captured proxy message queue."""
-        msgs = list(_proxy_messages)  # deque iteration is thread-safe
+        msgs = list(_proxy_messages)
+        newest_id = msgs[0].id if msgs else None
+        if newest_id == self._last_msg_id:
+            return
+        self._last_msg_id = newest_id
 
         def update_ui() -> None:
             try:
@@ -2434,13 +2339,35 @@ class LLauncherTUI(App):
             self.call_from_thread(warn_orphan)
             return
 
+        agents_cfg = config.get("agents", {})
+        is_ephemeral = not agents_cfg.get(agent, {}).get("persistent", False)
+        swap_url = get_proxy_url(config)
+
+        # Ephemeral models swap with each other; unload any running ephemeral
+        # before loading the requested one. Persistent models are never touched.
+        if is_ephemeral:
+            running = get_running_models(swap_url) or {}
+            for other, state in running.items():
+                if other == agent:
+                    continue
+                if not agents_cfg.get(other, {}).get("persistent", False):
+                    def mark_unloading(a=other):
+                        self._agent_transients[a] = "unloading"
+                        self.refresh_status()
+                    self.call_from_thread(mark_unloading)
+                    unload_model(swap_url, other)
+                    def clear_unloading(a=other):
+                        self._agent_transients.pop(a, None)
+                        self.refresh_status()
+                    self.call_from_thread(clear_unloading)
+
         def begin():
             self._agent_transients[agent] = "loading"
             self.refresh_status()
             self.notify(f"Loading {agent}…", timeout=2)
         self.call_from_thread(begin)
 
-        ok = preload_model(get_swap_url(config), agent)
+        ok = preload_model(swap_url, agent)
 
         def done():
             self._agent_transients.pop(agent, None)
@@ -2460,7 +2387,7 @@ class LLauncherTUI(App):
         self.call_from_thread(begin)
 
         config = load_config()
-        unload_model(get_swap_url(config), agent)
+        unload_model(get_proxy_url(config), agent)
 
         def done():
             self._agent_transients.pop(agent, None)
@@ -2477,7 +2404,7 @@ class LLauncherTUI(App):
         self.call_from_thread(set_unloading)
 
         config = load_config()
-        swap_url = get_swap_url(config)
+        swap_url = get_proxy_url(config)
         unload_model(swap_url, agent)
 
         def set_loading():
@@ -2497,16 +2424,10 @@ class LLauncherTUI(App):
         self.call_from_thread(done)
 
     @work(thread=True)
-    def _start_swap_worker(self) -> None:
+    def _start_proxy_worker(self) -> None:
         config = load_config()
-        if config.get("use_builtin_proxy"):
-            self.call_from_thread(lambda: self.notify("Starting built-in proxy…", timeout=2))
-            ok = start_builtin_proxy(config, silent=True)
-            label = "✓ Built-in proxy started!" if ok else "✗ Failed to start proxy (port in use?)."
-        else:
-            self.call_from_thread(lambda: self.notify("Starting llama-swap…", timeout=2))
-            ok = start_swap(config, silent=True)
-            label = "✓ llama-swap started!" if ok else "✗ Failed to start llama-swap."
+        ok = start_builtin_proxy(config, silent=True)
+        label = "✓ Proxy started!" if ok else "✗ Failed to start proxy (port in use?)."
 
         def done():
             self.refresh_status()
@@ -2514,20 +2435,13 @@ class LLauncherTUI(App):
         self.call_from_thread(done)
 
     @work(thread=True)
-    def _stop_swap_worker(self) -> None:
-        config = load_config()
-        if config.get("use_builtin_proxy"):
-            self.call_from_thread(lambda: self.notify("Stopping proxy…", timeout=2))
-            stop_builtin_proxy(silent=True)
-            label = "Built-in proxy stopped."
-        else:
-            self.call_from_thread(lambda: self.notify("Stopping llama-swap…", timeout=2))
-            stop_swap(config, silent=True)
-            label = "llama-swap stopped."
+    def _stop_proxy_worker(self) -> None:
+        self.call_from_thread(lambda: self.notify("Stopping proxy…", timeout=2))
+        stop_builtin_proxy(silent=True)
 
         def done():
             self.refresh_status()
-            self.notify(label, timeout=2)
+            self.notify("Proxy stopped.", timeout=2)
         self.call_from_thread(done)
 
     # ── Log viewer ────────────────────────────────────────────────────────────
@@ -2543,7 +2457,7 @@ class LLauncherTUI(App):
     def _load_log_worker(self, agent: str) -> None:
         try:
             config = load_config()
-            log_path = get_swap_log_path(config) if agent == "llama-swap" else get_log_path(config, agent)
+            log_path = get_log_path(config, agent)
             if not log_path.exists():
                 def no_log():
                     lw = self.query_one("#log-viewer", RichLog)
