@@ -275,6 +275,68 @@ def get_agent_vram(config: Dict) -> Dict[str, int]:
     return result
 
 
+
+def get_gpu_stats() -> Dict[str, Any]:
+    """Read GPU stats from sysfs (amd-drm/hwmon).
+
+    Returns dict with keys: gtt_total, gtt_used, vram_used, gpu_busy,
+    temperature (°C), power_w (watts), sclk_hz.
+    """
+    result: Dict[str, Any] = {
+        "gtt_total": 0, "gtt_used": 0, "vram_used": 0,
+        "gpu_busy": 0, "temperature": 0, "power_w": 0.0, "sclk_hz": 0,
+    }
+    try:
+        with open("/sys/class/drm/card1/device/mem_info_gtt_total") as f:
+            result["gtt_total"] = int(f.read().strip())
+    except Exception:
+        pass
+    try:
+        with open("/sys/class/drm/card1/device/mem_info_gtt_used") as f:
+            result["gtt_used"] = int(f.read().strip())
+    except Exception:
+        pass
+    try:
+        with open("/sys/class/drm/card1/device/mem_info_vram_used") as f:
+            result["vram_used"] = int(f.read().strip())
+    except Exception:
+        pass
+    try:
+        with open("/sys/class/drm/card1/device/gpu_busy_percent") as f:
+            result["gpu_busy"] = int(f.read().strip())
+    except Exception:
+        pass
+    try:
+        with open("/sys/class/drm/card1/device/hwmon/hwmon2/temp1_input") as f:
+            result["temperature"] = int(f.read().strip()) // 1000
+    except Exception:
+        pass
+    try:
+        with open("/sys/class/drm/card1/device/hwmon/hwmon2/power1_average") as f:
+            result["power_w"] = int(f.read().strip()) / 1_000_000
+    except Exception:
+        pass
+    try:
+        with open("/sys/class/drm/card1/device/hwmon/hwmon2/freq1_input") as f:
+            result["sclk_hz"] = int(f.read().strip())
+    except Exception:
+        pass
+    return result
+
+
+def _fmt_watts(w: float) -> str:
+    if w >= 1:
+        return f"{w:.1f}W"
+    return f"{w*1000:.0f}mW"
+
+
+def _fmt_hz(hz: int) -> str:
+    if hz >= 1_000_000_000:
+        return f"{hz/1_000_000_000:.2f}GHz"
+    if hz >= 1_000_000:
+        return f"{hz//1_000_000}MHz"
+    return f"{hz}Hz"
+
 def get_proxy_url(config: Dict) -> str:
     return f"http://localhost:{config.get('swap_port', 8080)}"
 
@@ -1665,6 +1727,27 @@ Label.cfg-title {
     padding-top: 1;
     background: #161b22;
 }
+
+#gpu-header {
+    color: #58a6ff;
+    text-style: bold;
+    margin-bottom: 1;
+}
+#gpu-stats-block, #gpu-bar-block, #gpu-agent-vram-block {
+    margin: 0 0 1 0;
+}
+#gpu-actions {
+    height: 3;
+    align: left middle;
+    padding: 0 1;
+    margin-top: 1;
+}
+#btn-refresh-gpu {
+    background: #1c1c2e;
+    color: #8b949e;
+    border: tall #30363d;
+}
+#btn-refresh-gpu:hover { background: #30363d; color: white; }
 """
 
 
@@ -1940,6 +2023,15 @@ class LLauncherTUI(App):
             with TabPane("Messages", id="messages"):
                 yield DataTable(id="msg-table", cursor_type="row", zebra_stripes=True)
 
+
+        with TabPane("GPU", id="gpu"):
+            yield Static("🦙 GPU Monitor", id="gpu-header")
+            yield Static(id="gpu-stats-block")
+            yield Static(id="gpu-bar-block")
+            yield Static(id="gpu-agent-vram-block")
+            with Horizontal(id="gpu-actions"):
+                yield Button("⟳ Refresh", id="btn-refresh-gpu")
+
             with TabPane("Configure", id="configure-tab"):
                 yield Label(
                     "Press [bold cyan]c[/bold cyan] or the button below to open the agent configuration form.",
@@ -2188,6 +2280,7 @@ class LLauncherTUI(App):
         bid = event.button.id
         actions = {
             "btn-refresh": self.refresh_status,
+        "btn-refresh-gpu": self.refresh_gpu_tab,
             "btn-start": self.action_start_selected,
             "btn-stop": self.action_stop_selected,
             "btn-restart": self.action_restart_selected,
